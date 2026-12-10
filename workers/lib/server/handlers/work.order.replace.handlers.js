@@ -9,7 +9,7 @@ const {
   IN_OPERATION_STATUS,
   FAULTY_STATUS
 } = require('../../constants')
-const { assertWorkOrderUnlocked, updateThingConfirmed, withWorkOrderBusy } = require('../lib/work.orders')
+const { assertWorkOrderUnlocked, updateThingConfirmed, repairBatchActionUID, withWorkOrderBusy } = require('../lib/work.orders')
 const { getHbmConfig, partKind, seatOf, isSeated, isAttached, assertSeatFits } = require('../lib/hbm')
 
 function _fail (code, statusCode = 400) {
@@ -148,11 +148,16 @@ async function _replace (ctx, req, { woId, replacementPartId, toLocation, reason
 
   const outStatus = status ?? FAULTY_STATUS
   const link = { workOrderId: wo.id, ...(wo.code ? { workOrderCode: wo.code } : {}) }
+  // Both updates carry one repair batch UID so the swap shows on Repair
+  // History. They still go one after the other: the replacement can only take
+  // the seat once the out part has left it. parentDeviceId: null is what the
+  // page counts as a removal; the rollback below is left untagged.
+  const tagged = { batchActionUID: repairBatchActionUID(wo.id, ts) }
 
-  await updateThingConfirmed(ctx, req, outPart, { location: toLocation, pos: null, status: outStatus, ...link }, 'ERR_WO_REPLACE_OUT_FAILED')
+  await updateThingConfirmed(ctx, req, outPart, { location: toLocation, pos: null, status: outStatus, parentDeviceId: null, ...link }, 'ERR_WO_REPLACE_OUT_FAILED', tagged)
 
   try {
-    await updateThingConfirmed(ctx, req, replacement, { location: hbm.location, pos: seat, status: IN_OPERATION_STATUS, ...link }, 'ERR_WO_REPLACEMENT_PUSH_FAILED')
+    await updateThingConfirmed(ctx, req, replacement, { location: hbm.location, pos: seat, status: IN_OPERATION_STATUS, ...link }, 'ERR_WO_REPLACEMENT_PUSH_FAILED', tagged)
   } catch (err) {
     try {
       await updateThingConfirmed(ctx, req, outPart, {
