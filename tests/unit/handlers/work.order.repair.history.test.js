@@ -3,6 +3,7 @@
 const test = require('brittle')
 const { replaceWorkOrderPart } = require('../../../workers/lib/server/handlers/work.order.replace.handlers')
 const { submitWorkOrderAction, repairBatchActionUID } = require('../../../workers/lib/server/lib/work.orders')
+const { isAttached } = require('../../../workers/lib/server/lib/hbm')
 const { WO_RACK, userMeta, part, buildHbmCtx } = require('../helpers/hbm')
 
 const TANK = 'acme.container'
@@ -35,15 +36,26 @@ const doneActions = (flow) => flow.pushed.map((push, i) => ({
   votesPos: [push.voter]
 }))
 
-// Mirrors how moria-app-ui builds Repair History (Views/Inventory/Repairs/
-// hooks/repairHistoryData.utils.ts, app/utils/actionUtils.ts): done actions
-// whose UID ends in -repair, grouped by UID; the WO from the first action that
-// names one; a removal is info.parentDeviceId === null; the Added / Removed
-// rows come from the WO's out / replacement moves for the batch's parts.
+// The ork's queryActions with suffix: 'repair' (miningos-wrk-ork,
+// aggr.proc.ork.wrk.js): a regex on the end of the stored batchActionUID
+// string. No separate suffix field is stored, so a UID composed here matches
+// the same way as one pushActionsBatch composes. What this cannot show is that
+// the ork stores the UID at all; that was checked against the ork code
+// (_execActionInstant writes it to the done store), not by these tests.
+const orkRepairActions = (actions) => actions.filter(a => /repair$/.test(a.batchActionUID ?? ''))
+
+// Mirrors how moria-app-ui builds Repair History from the ork's answer
+// (Views/Inventory/Repairs/hooks/useRepairHistoryData.ts,
+// repairHistoryData.utils.ts, app/utils/actionUtils.ts): actions with a string
+// UID, grouped by UID; the WO from the first action that names one; the user
+// is the WO assignee, else the first voter; a removal is
+// info.parentDeviceId === null; the Added / Removed rows come from the WO's
+// out / replacement moves for the batch's parts. Miner code and summary
+// details the page also shows are not modelled.
 function repairHistory (actions, workOrdersById) {
   const groups = new Map()
-  for (const action of actions) {
-    if (typeof action.batchActionUID !== 'string' || !action.batchActionUID.endsWith('-repair')) continue
+  for (const action of orkRepairActions(actions)) {
+    if (typeof action.batchActionUID !== 'string') continue
     if (!groups.has(action.batchActionUID)) groups.set(action.batchActionUID, [])
     groups.get(action.batchActionUID).push(action)
   }
@@ -59,7 +71,7 @@ function repairHistory (actions, workOrdersById) {
     }
     return {
       workOrderId,
-      user: params[0].votesPos[0],
+      user: workOrdersById[workOrderId]?.info?.assignedTo || params[0].votesPos[0],
       changes: `${params.length - removals} Additions, ${removals} Removals`,
       rows
     }
@@ -83,6 +95,17 @@ test('repair history: an HBM swap pushes both part updates under one repair batc
   t.is(things[1].info.parentDeviceId, null, 'the out part is left with no parent')
 })
 
+test('repair history: the out update clears the whole parent link, so the part no longer reads as attached', async (t) => {
+  const linked = { parentDeviceId: 'miner-1', parentDeviceCode: 'M-1', parentDeviceSN: 'SN-M-1' }
+  const things = [hbmWo(), part('hashboard', 'hb-out', { ...outHb().info, ...linked }), spareHb()]
+  const flow = buildHbmCtx({ things })
+  await replaceWorkOrderPart(flow.ctx, request())
+
+  const { info } = flow.pushed[0].params[0]
+  t.alike([info.parentDeviceId, info.parentDeviceCode, info.parentDeviceSN], [null, null, null])
+  t.absent(isAttached(things[1]))
+})
+
 test('repair history: the swap appears with its WO and user, the out part Removed and the replacement Added', async (t) => {
   const things = [hbmWo(), outHb(), spareHb()]
   const flow = buildHbmCtx({ things })
@@ -98,8 +121,20 @@ test('repair history: the swap appears with its WO and user, the out part Remove
   })
 })
 
-test('repair history: the rollback after a refused replacement is not tagged', async (t) => {
-  const things = [hbmWo(), outHb(), spareHb()]
+test('repair history: on a WO with an assignee the page shows the assignee, as it does for miner repairs', async (t) => {
+  const wo = hbmWo()
+  wo.info.assignedTo = 'lead@test'
+  const things = [wo, outHb(), spareHb()]
+  const flow = buildHbmCtx({ things })
+  await replaceWorkOrderPart(flow.ctx, request())
+
+  t.is(repairHistory(doneActions(flow), { 'wo-1': things[0] })[0].user, 'lead@test')
+})
+
+test('repair history: the rollback after a refused replacement is not tagged and puts the out part back as it was', async (t) => {
+  const linked = { parentDeviceId: 'miner-1', parentDeviceCode: 'M-1', parentDeviceSN: 'SN-M-1' }
+  const before = { ...outHb().info, ...linked }
+  const things = [hbmWo(), part('hashboard', 'hb-out', before), spareHb()]
   const flow = buildHbmCtx({ things, callErrors: { 'hb-new': '[HRPC_ERR]=ERR_PART_POS_OCCUPIED' } })
   await t.exception(() => replaceWorkOrderPart(flow.ctx, request()), /ERR_PART_POS_OCCUPIED/)
 
@@ -108,6 +143,19 @@ test('repair history: the rollback after a refused replacement is not tagged', a
     ['hb-new', true],
     ['hb-out', false]
   ])
+  const { info } = things[1]
+  t.alike(
+    [info.location, info.pos, info.status, info.parentDeviceId, info.parentDeviceCode, info.parentDeviceSN],
+    [before.location, before.pos, before.status, before.parentDeviceId, before.parentDeviceCode, before.parentDeviceSN]
+  )
+})
+
+test('repair history: only the swap reaches the page, not the untagged rollback', async (t) => {
+  const things = [hbmWo(), outHb(), spareHb()]
+  const flow = buildHbmCtx({ things, callErrors: { 'hb-new': '[HRPC_ERR]=ERR_PART_POS_OCCUPIED' } })
+  await t.exception(() => replaceWorkOrderPart(flow.ctx, request()))
+
+  t.alike(orkRepairActions(doneActions(flow)).map(a => a.params[0].id), ['hb-out', 'hb-new'])
 })
 
 test('repair history: other work order writes carry no batch UID, so miner repairs are unchanged', async (t) => {
